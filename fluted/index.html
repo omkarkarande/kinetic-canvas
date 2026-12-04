@@ -32,9 +32,9 @@
 //  wallpaper.
 //
 //  Performance budget (wallpaper = always on, must be cheap):
-//    - 4 noise evaluations per fragment (2 warp + 1 main + grain hash)
+//    - 4 value-noise samples in color mode (2 warp, 1 main, 1 palette) plus grain
 //    - DPR capped at 1.0 — fluted glass detail doesn't benefit from retina
-//    - 15 fps cap — slow drift doesn't need higher frame rates
+//    - 24 fps target with one timer, suspended while the document is hidden
 //    - Uniforms that don't change per-frame are uploaded only on resize
 //    - Plash pauses the WebView when occluded; visibility API added as safety net
 //
@@ -48,7 +48,8 @@
 //    HIGHLIGHT_STRENGTH — brightness of edge highlights on ridges
 //    SHADOW_STRENGTH    — depth shading intensity across each ridge
 //    GLASS_COLOR        — final brightness (0.0–1.0)
-//    COLOR_MODE         — true = palette-mapped color, false = monochrome
+//    COLOR_MODE         — enable colored light, or disable for monochrome
+//    GLOW_STRENGTH      — intensity of the colored light behind the glass
 //
 // =============================================================================
 
@@ -64,6 +65,7 @@ const canvas = document.getElementById('canvas');
 // when composited over the desktop by Plash.
 const gl = canvas.getContext('webgl2', {
   antialias: false,
+  depth: false,
   premultipliedAlpha: false
 });
 
@@ -77,13 +79,12 @@ if (!gl) {
 // =============================================================================
 
 // -- Vertex shader ------------------------------------------------------------
-// Minimal pass-through. The quad vertices are already in clip space [-1,1],
-// so no model/view/projection transform is needed.
+// One oversized triangle covers the viewport. Its vertices need no buffer.
 const vertexShaderSource = `#version 300 es
-in vec2 position;
+const vec2 corners[3] = vec2[3](vec2(-1, -1), vec2(3, -1), vec2(-1, 3));
 
 void main() {
-  gl_Position = vec4(position, 0.0, 1.0);
+  gl_Position = vec4(corners[gl_VertexID], 0.0, 1.0);
 }`;
 
 // -- Fragment shader ----------------------------------------------------------
@@ -131,6 +132,7 @@ const float GLASS_COLOR        = 225.0 / 255.0;  // Cap brightness at 225 to red
 
 // Toggle between palette-mapped color and monochrome. Flip and reload.
 const bool  COLOR_MODE         = true;
+const float GLOW_STRENGTH      = 0.25;   // Intensity of the diffuse halo.
 
 // Palette sampled from a fluted-glass reference photo by hue-banded averaging
 // of all chromatic pixels (excluding blacks and desaturated highlights). The
@@ -220,17 +222,10 @@ vec3 paletteColor(float t) {
   return            mix(PALETTE_6, PALETTE_7, (t - 0.72) / 0.28);       // cool plateau
 }
 
-// =============================================================================
-// Main
-// =============================================================================
 void main() {
   // -- Coordinate setup -------------------------------------------------------
-  vec2 uv = gl_FragCoord.xy / uResolution.xy;
-
-  vec2 worldPosition = uv
-    * vec2(uResolution.x / uResolution.y, 1.0)  // Aspect ratio correction
-    * ZOOM                                        // Noise field scale
-    + uSpatialOffset;                             // Random region per reload
+  // Both axes use viewport height so the field keeps its aspect ratio.
+  vec2 worldPosition = gl_FragCoord.xy / uResolution.y * ZOOM + uSpatialOffset;
 
   // -- Animation timing -------------------------------------------------------
   const float TIME_SCALE = SPEED * 0.0015;
@@ -277,9 +272,8 @@ void main() {
   // white). Single noise naturally spans 0–1 with harsher transitions.
   // smoothstep pushes the contrast further — steepens the gradient so
   // transitions between black and white are sharper.
-  float noiseValue = valueNoise(refractedPosition + vec2(warpX, warpY) * WARP_STRENGTH);
-  noiseValue = noiseValue * noiseValue;
-  noiseValue = smoothstep(0.2, 0.8, noiseValue);
+  float lightField = valueNoise(refractedPosition + vec2(warpX, warpY) * WARP_STRENGTH);
+  float noiseValue = smoothstep(0.2, 0.8, lightField * lightField);
 
   // -- Static grain layer (applied to noise, under the glass) -----------------
   // Decision: Grain is mixed into the noise before glass effects so it looks
@@ -293,12 +287,9 @@ void main() {
   noiseValue += grainValue * GRAIN_STRENGTH;
 
   // -- Glass edge highlights --------------------------------------------------
-  // Decision: fwidth()-adaptive edge width ensures highlights are ~2px wide
-  // regardless of resolution. smoothstep on both edges (near 0 and near 1)
-  // creates thin bright lines at stripe boundaries.
-  float edgeWidth = max(0.002, fwidth(gl_FragCoord.x * invStripeWidth));
-  float highlight = 1.0 - smoothstep(0.0, edgeWidth * 2.0, localX)
-                        * smoothstep(1.0, 1.0 - edgeWidth * 2.0, localX);
+  // localX advances by invStripeWidth per pixel on either side of a seam.
+  float edgeDistance = min(localX, 1.0 - localX);
+  float highlight = 1.0 - smoothstep(0.0, 2.0 * max(0.002, invStripeWidth), edgeDistance);
 
   // -- Shadow gradient per stripe ---------------------------------------------
   // Decision: mix(localX, localX², 0.3) approximates pow(localX, 1.3) without
@@ -313,23 +304,26 @@ void main() {
   float brightness = noiseValue + highlight * HIGHLIGHT_STRENGTH * noiseValue;
   brightness *= (1.0 - shadow);
 
-  // -- Color selection --------------------------------------------------------
-  // Decision: A second, independent low-frequency noise field picks which
-  // palette color shows at each point — decoupled from brightness. This gives
-  // the image spatially separated color regions (an orange zone, a tan zone,
-  // etc.) instead of a single brightness-driven color ramp.
-  // The COLOR_SCALE multiplier makes color regions larger than brightness
-  // features; the vec2(11.3, 7.7) offset decorrelates this field from the
-  // main noise so the two don't line up suspiciously.
-  float colorIndex = valueNoise(driftedPosition * COLOR_SCALE + vec2(11.3, 7.7));
-  vec3 tint = paletteColor(colorIndex);
-
-  // -- Output -----------------------------------------------------------------
-  // Monochrome path: brightness → grayscale, GLASS_COLOR dims pure-white harshness.
-  // Color path: tint picks the hue, brightness acts as the illumination mask
-  // (dark regions fade to black, glass highlights brighten the tint).
   brightness *= GLASS_COLOR;
-  vec3 rgb = COLOR_MODE ? tint * brightness : vec3(brightness);
+  vec3 rgb = vec3(brightness);
+  if (COLOR_MODE) {
+    // A separate low-frequency field picks the hue independently of the light.
+    float colorIndex = valueNoise(driftedPosition * COLOR_SCALE + vec2(11.3, 7.7));
+    vec3 tint = paletteColor(colorIndex);
+    rgb = tint * brightness;
+    // Use the same refracted field for the broad halo and the tighter bright core.
+    float halo = smoothstep(0.24, 0.82, lightField);
+    float core = smoothstep(0.78, 0.97, lightField);
+    float emission = halo + core * (1.2 + 0.3 * highlight);
+    float glow = 1.0 - exp(-emission * GLOW_STRENGTH * GLASS_COLOR);
+    // Limit all channels by the brightest channel's headroom to preserve hue.
+    float tintPeak = max(tint.r, max(tint.g, tint.b));
+    float headroom = max(0.0, 1.0 - tintPeak * brightness);
+    rgb += (tint / tintPeak) * headroom * glow;
+    // A trace of white at the hottest points leaves the outer halo saturated.
+    float whiteMix = 0.72 * GLOW_STRENGTH * core * core;
+    rgb = mix(rgb, vec3(1.0), whiteMix);
+  }
   fragColor = vec4(rgb, 1.0);
 }`;
 
@@ -365,26 +359,7 @@ if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
 gl.useProgram(program);
 
 // =============================================================================
-// 5. Geometry — Full-screen Quad
-// =============================================================================
-// Decision: TRIANGLE_STRIP with 4 vertices. Most efficient for a full-screen
-// quad — single draw call, no index buffer, 2 triangles.
-
-const quadBuffer = gl.createBuffer();
-gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
-gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
-  -1, -1,   // Bottom-left
-   1, -1,   // Bottom-right
-  -1,  1,   // Top-left
-   1,  1    // Top-right
-]), gl.STATIC_DRAW);
-
-const positionAttribute = gl.getAttribLocation(program, 'position');
-gl.enableVertexAttribArray(positionAttribute);
-gl.vertexAttribPointer(positionAttribute, 2, gl.FLOAT, false, 0, 0);
-
-// =============================================================================
-// 6. Uniform Locations
+// 5. Uniform Locations
 // =============================================================================
 
 const uniforms = {
@@ -394,7 +369,7 @@ const uniforms = {
 };
 
 // =============================================================================
-// 7. Randomization
+// 6. Randomization
 // =============================================================================
 // Decision: Each reload gets a unique starting state via two mechanisms:
 //   - randomSeed offsets the time uniform → different animation phase
@@ -413,7 +388,7 @@ const spatialOffset = [Math.random() * 100.0, Math.random() * 100.0];
 gl.uniform2f(uniforms.spatialOffset, spatialOffset[0], spatialOffset[1]);
 
 // =============================================================================
-// 8. Resize Handler
+// 7. Resize Handler
 // =============================================================================
 // Decision: DPR capped at 1.0. For a background wallpaper with glass stripes,
 // retina resolution adds no visible detail but multiplies fragment count
@@ -425,8 +400,10 @@ gl.uniform2f(uniforms.spatialOffset, spatialOffset[0], spatialOffset[1]);
 function handleResize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 1.0);
 
-  canvas.width  = Math.floor(window.innerWidth  * dpr);
-  canvas.height = Math.floor(window.innerHeight * dpr);
+  const width = Math.floor(window.innerWidth * dpr);
+  const height = Math.floor(window.innerHeight * dpr);
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
 
   gl.viewport(0, 0, canvas.width, canvas.height);
   gl.uniform2f(uniforms.resolution, canvas.width, canvas.height);
@@ -443,52 +420,38 @@ window.addEventListener('resize', () => {
 handleResize();
 
 // =============================================================================
-// 9. Render Loop
+// 8. Render Loop
 // =============================================================================
-// Decision: 15 fps cap. Slow organic drift is visually indistinguishable at
-// 15 vs 60 fps, but the GPU duty cycle drops ~75%. The rAF callback still
-// fires at display refresh rate (60–120 Hz) and skips most frames — the
-// per-skip overhead is ~0.01ms, which is acceptable.
-
-const TARGET_FPS      = 24;
+// Schedule against a running deadline to avoid accumulating render time or
+// rounding each frame interval up to a whole number of display refreshes.
+const TARGET_FPS = 24;
 const frameDurationMs = 1000 / TARGET_FPS;
-const startTime       = performance.now();
-let   lastFrameTime   = 0;
-let   paused          = false;
+const startTime = performance.now();
+let nextFrameTime = startTime;
+let frameTimer = null;
 
-function renderFrame(currentTime) {
-  if (paused) return;
+function renderFrame() {
+  const elapsedSeconds = (performance.now() - startTime) / 1000;
+  gl.uniform1f(uniforms.time, randomSeed + elapsedSeconds);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-  if (currentTime - lastFrameTime >= frameDurationMs) {
-    lastFrameTime = currentTime;
-
-    const elapsedSeconds = (currentTime - startTime) / 1000;
-    gl.uniform1f(uniforms.time, randomSeed + elapsedSeconds);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-  }
-
-  requestAnimationFrame(renderFrame);
+  const now = performance.now();
+  const intervals = Math.max(1, Math.floor((now - nextFrameTime) / frameDurationMs) + 1);
+  nextFrameTime += intervals * frameDurationMs;
+  frameTimer = setTimeout(renderFrame, Math.ceil(nextFrameTime - now));
 }
 
-requestAnimationFrame(renderFrame);
+function syncVisibility() {
+  clearTimeout(frameTimer);
+  frameTimer = null;
+  if (document.hidden) return;
 
-// =============================================================================
-// 10. Visibility — pause when hidden to save GPU/battery
-// =============================================================================
-// Decision: Safety net beyond Plash's occlusion detection. When used in a
-// browser tab, screen sharing, or other contexts, the Page Visibility API
-// ensures we stop rendering entirely when the tab is hidden — saving GPU
-// cycles and battery.
+  nextFrameTime = performance.now();
+  renderFrame();
+}
 
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) {
-    paused = true;
-  } else {
-    lastFrameTime = performance.now();
-    paused = false;
-    requestAnimationFrame(renderFrame);
-  }
-});
+document.addEventListener('visibilitychange', syncVisibility);
+syncVisibility();
 </script>
 </body>
 </html>
