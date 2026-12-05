@@ -8,55 +8,68 @@ work well as live desktop wallpapers via [Plash](https://github.com/sindresorhus
 on macOS.
 
 Each canvas is a single self-contained `index.html`: one fragment shader,
-domain-warped FBM noise, no dependencies, no build step. Open it in any modern
+no dependencies, no build step. Open it in any modern
 browser and it runs.
 
 ## Canvases
 
-> Previews below are sped up ~3× so motion is visible in a short clip — the
-> actual ambient pace is much slower.
+> Dithered and dotted previews are sped up ~3×. The fluted mode previews
+> below show the actual animation speed.
 
 ### `dithered/`
 **Dithered FBM** — binary black/white pixels via an 8×8 Bayer ordered-dithering
 matrix, driven by domain-warped FBM noise. Slow organic motion with a crisp
 retro/print aesthetic.
 
-![Dithered FBM preview](dithered/demo.gif)
+<img src="dithered/demo.gif" alt="Dithered FBM preview" style="border-radius: 12px" />
 
 ### `dotted/`
 **Dotted FBM** — a halftone grid of white dots on black. Dot radii are modulated
 by the same warped noise field, producing a breathing halftone look.
 
-![Dotted FBM preview](dotted/demo.gif)
+<img src="dotted/demo.gif" alt="Dotted FBM preview" style="border-radius: 12px" />
 
 ### `fluted/`
-**Fluted Glass FBM** — animated noise refracted through vertical fluted glass
-ridges. Each ridge acts as a cylindrical lens with edge highlights and shadow
-gradients for a 3D glass appearance. Toggle `COLOR_MODE` for an MCM-inspired
-palette or pure monochrome.
+**Fluted Glass** starts in controlled mode: defined arcs with moving bends,
+shadows, and amber/teal color changes. Select the pattern near the top of
+`fluted/index.html`, save, and reload the page in Plash:
+
+```js
+const NOISE_MODE = 'controlled'; // Selected: animated arcs and color flow.
+// Use 'default' to restore the original domain-warped noise and color drift.
+```
+
+`default` preserves the original noise, glass, and grain. `controlled` uses the
+phone composition's arcs and uneven shadows with visible flow and a traveling
+amber/teal color field. Both modes fill the desktop, run at up to 24 fps with
+DPR 1, and pause rendering while hidden.
+
+`SPEED` controls both modes (`0` freezes all motion and color changes).
+`COLOR_MODE = false` makes either monochrome. Controlled mode also exposes
+`ARC_MOTION_MULTIPLIER`, `ARC_SCALE`, and `ARC_GRAIN_STRENGTH`.
+
+These two previews play at **real-time speed**:
 
 <table>
   <tr>
-    <td><img src="fluted/demo-color.gif" alt="Fluted Glass FBM preview (color)" /></td>
-    <td><img src="fluted/demo-mono.gif" alt="Fluted Glass FBM preview (monochrome)" /></td>
+    <td><img src="fluted/demo-controlled.gif" alt="Selected controlled arcs with animated color" style="border-radius: 12px" /></td>
+    <td><img src="fluted/demo-color.gif" alt="Original animated fluted noise" style="border-radius: 12px" /></td>
   </tr>
   <tr>
-    <td align="center"><sub><code>COLOR_MODE = true</code></sub></td>
-    <td align="center"><sub><code>COLOR_MODE = false</code></sub></td>
+    <td align="center"><sub><code>NOISE_MODE = 'controlled'</code> · selected</sub></td>
+    <td align="center"><sub><code>NOISE_MODE = 'default'</code></sub></td>
   </tr>
 </table>
 
 ## Shared design
 
-All three share the same engine:
+The desktop canvases share these conventions:
 
-- WebGL2 fragment shader, full-screen triangle-strip quad
-- Domain-warped value-noise FBM (2-octave warp × 2 axes + main FBM)
-- Diagonal drift for directional flow on top of the organic warp
+- A WebGL2 fragment shader fills the viewport
+- Dithered/dotted use warped noise; fluted offers original noise or controlled arcs
 - Per-reload randomized time and spatial offset — every launch looks different
 - DPR capped at 1.0, frame rate capped (15–24 fps) — cheap enough to run always-on
-- Per-edge vignette fade
-- All tunables are GLSL `const` — edit the top of the fragment shader and reload
+- Visual tunables are GLSL `const`; fluted’s `NOISE_MODE` flag is JavaScript near the top of its file
 
 ## Running locally
 
@@ -102,11 +115,13 @@ so these canvases don't burn GPU when you can't see them.
 
 ### Tweaking a canvas for your setup
 
-Every tunable lives as a `const` at the top of the fragment shader in each
-`index.html` — look for the `Tunable constants` block. Common knobs:
+Visual tunables live as `const` values in each fragment shader — look for the
+`Tunable constants` block. Fluted’s `NOISE_MODE` flag is near the top of its
+JavaScript. Common visual controls:
 
 - `SPEED` — animation speed (0 = frozen)
-- `ZOOM` — noise field scale (lower = larger blobs)
+- `ZOOM` — noise field scale in dithered/dotted and fluted’s default mode
+- `ARC_SCALE` / `STRIPE_WIDTH` — arc scale and glass pane width in fluted
 - `BRIGHTNESS` / `DOT_COLOR` / `GLASS_COLOR` — overall brightness
 - `FADE_TOP` / `FADE_BOTTOM` / `FADE_LEFT` / `FADE_RIGHT` — per-edge vignette
 

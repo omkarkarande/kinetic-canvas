@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Fluted Glass FBM</title>
+  <title>Fluted Glass</title>
   <style>
     html, body {
       margin: 0;
@@ -21,41 +21,16 @@
 <canvas id="canvas"></canvas>
 
 <script>
-// =============================================================================
-//
-//  Fluted Glass FBM — Animated noise refracted through vertical glass ridges
-//
-//  A full-screen WebGL2 fragment shader that renders domain-warped FBM noise
-//  viewed through vertical fluted glass. Each ridge acts as a cylindrical lens
-//  that distorts the noise horizontally. Edge highlights and shadow gradients
-//  give the glass a 3D appearance. Designed to run as a Plash (macOS) desktop
-//  wallpaper.
-//
-//  Performance budget (wallpaper = always on, must be cheap):
-//    - 4 value-noise samples in color mode (2 warp, 1 main, 1 palette) plus grain
-//    - DPR capped at 1.0 — fluted glass detail doesn't benefit from retina
-//    - 24 fps target with one timer, suspended while the document is hidden
-//    - Uniforms that don't change per-frame are uploaded only on resize
-//    - Plash pauses the WebView when occluded; visibility API added as safety net
-//
-//  Tunable constants (all in the fragment shader):
-//    SPEED              — animation speed (0 = frozen, 100 = very fast)
-//    DRIFT_SCALE        — diagonal drift intensity (0 = none)
-//    ZOOM               — noise field zoom (* on worldPosition)
-//    WARP_STRENGTH      — how much the warp distorts the main noise
-//    STRIPE_WIDTH       — pixel width of each glass ridge (count adapts to viewport)
-//    DISTORTION_STRENGTH — lens refraction intensity per ridge
-//    HIGHLIGHT_STRENGTH — brightness of edge highlights on ridges
-//    SHADOW_STRENGTH    — depth shading intensity across each ridge
-//    GLASS_COLOR        — final brightness (0.0–1.0)
-//    COLOR_MODE         — enable colored light, or disable for monochrome
-//    GLOW_STRENGTH      — intensity of the colored light behind the glass
-//
-// =============================================================================
+// Pick the animation, save, and reload the page in Plash.
+const NOISE_MODE = 'controlled'; // 'default' = original noise; 'controlled' = flowing arcs.
+if (!['default', 'controlled'].includes(NOISE_MODE)) {
+  throw new Error("NOISE_MODE must be 'default' or 'controlled'.");
+}
 
-// =============================================================================
-// 1. WebGL Context
-// =============================================================================
+// Both modes animate continuously and change color. The controlled mode uses
+// the phone canvas's arcs and local shadows, with stronger motion and a moving
+// amber/teal color field. Pane spacing stays fixed while the light moves.
+// One fullscreen triangle, DPR <= 1, 24 fps, and no timer while hidden.
 
 const canvas = document.getElementById('canvas');
 
@@ -88,16 +63,10 @@ void main() {
 }`;
 
 // -- Fragment shader ----------------------------------------------------------
-// All visual work happens here. Per-fragment pipeline:
-//   1. Convert pixel → world coordinates (aspect-corrected, zoomed, offset)
-//   2. Apply diagonal drift over time
-//   3. Compute fluted glass stripe local coords and lens refraction offset
-//   4. Domain-warp with valueNoise at refracted position (two decorrelated axes)
-//   5. Sample main noise → contrast curve
-//   6. Apply glass edge highlights and shadow gradient
-//   7. Output final brightness
+// The mode flag selects the original noise field or the controlled arc field.
 const fragmentShaderSource = `#version 300 es
 precision highp float;
+precision highp int;
 
 out vec4 fragColor;
 
@@ -222,7 +191,7 @@ vec3 paletteColor(float t) {
   return            mix(PALETTE_6, PALETTE_7, (t - 0.72) / 0.28);       // cool plateau
 }
 
-void main() {
+void renderDefaultNoise() {
   // -- Coordinate setup -------------------------------------------------------
   // Both axes use viewport height so the field keeps its aspect ratio.
   vec2 worldPosition = gl_FragCoord.xy / uResolution.y * ZOOM + uSpatialOffset;
@@ -325,7 +294,140 @@ void main() {
     rgb = mix(rgb, vec3(1.0), whiteMix);
   }
   fragColor = vec4(rgb, 1.0);
-}`;
+}
+
+// Controlled-mode settings. SPEED and COLOR_MODE above apply to both modes.
+const float ARC_SCALE = 1.0;
+const float ARC_MOTION_MULTIPLIER = 4.0; // Visible flow over seconds, not minutes.
+const float ARC_DISTORTION_STRENGTH = 0.010;
+const float ARC_HIGHLIGHT_STRENGTH = 0.045;
+const float ARC_SHADOW_STRENGTH = 0.065;
+const float ARC_GRAIN_STRENGTH = 4.5 / 255.0;
+
+float bell(float x) { return exp(-x * x); }
+
+// Integer avalanche avoids floating-point hash patterns in the fine grain.
+float pixelNoise(uvec2 pixel, uint seed) {
+  uint h = pixel.x * 0x9e3779b9u ^ pixel.y * 0x85ebca6bu ^ seed;
+  h ^= h >> 16u; h *= 0x7feb352du;
+  h ^= h >> 15u; h *= 0x846ca68bu; h ^= h >> 16u;
+  return float(h & 0x00ffffffu) / 16777216.0 - 0.5;
+}
+
+void renderControlledNoise() {
+  vec2 p = (gl_FragCoord.xy - 0.5 * uResolution) / uResolution.y * ARC_SCALE;
+  float t = uTime * SPEED * 0.0015 * ARC_MOTION_MULTIPLIER;
+  float a = hash(uSpatialOffset + vec2(9.1, 23.8));
+  float b = hash(uSpatialOffset + vec2(43.5, 7.2));
+  float c = hash(uSpatialOffset + vec2(17.3, 61.4));
+  float d = hash(uSpatialOffset + vec2(73.4, 35.6));
+  float e = hash(uSpatialOffset + vec2(26.1, 90.7));
+  float f = hash(uSpatialOffset + vec2(82.1, 14.9));
+  float g = hash(uSpatialOffset + vec2(37.6, 53.1));
+  float h = hash(uSpatialOffset + vec2(65.1, 72.2));
+
+  float localX = fract(gl_FragCoord.x / STRIPE_WIDTH);
+  // Fine glass only nudges the curve; it does not cut it into sawtooth steps.
+  p.x += ARC_DISTORTION_STRENGTH * (2.0 * localX * localX - 0.5);
+  float angle = mix(-0.36, 0.36, d) + 0.12*sin(t*0.29 + a*6.28);
+  vec2 q = vec2(cos(angle)*p.x + sin(angle)*p.y,
+                -sin(angle)*p.x + cos(angle)*p.y);
+  // Some compositions rise from the opposite edge, keeping the collection varied.
+  float side = e > 0.78 ? -1.0 : 1.0;
+  q.y *= side;
+
+  float center = mix(-0.44, 0.44, a) + 0.12 * sin(t * 0.43 + c*6.28);
+  float curvature = mix(-0.52, 0.70, b) + 0.20*sin(t*0.37 + f*6.28);
+  float slope = mix(-0.23, 0.23, c) + 0.10*sin(t*0.47 + h*6.28);
+  float base = mix(-0.11, 0.12, d) + 0.15 * sin(t * 0.59 + b * 6.28);
+  float x = q.x - center;
+  float cubic = mix(-0.13, 0.13, e);
+  float curve = base + curvature*x*x + slope*x + cubic*x*x*x;
+  float derivative = 2.0*curvature*x + slope + 3.0*cubic*x*x;
+  // Two nonrepeating bends change the curve locally without making a wave train.
+  float bendCenter = mix(-0.52,0.54,f) + 0.16*sin(t*0.41 + e*6.28);
+  float bendWidth = mix(0.21,0.42,g) * (1.0 + 0.12*sin(t*0.53 + d*6.28));
+  float bendAmp = mix(-0.11,0.12,h) + 0.075*sin(t*0.73 + g*6.28);
+  float bendX = (q.x-bendCenter)/bendWidth;
+  float localBend = bendAmp*bell(bendX);
+  float shoulderX = (q.x+bendCenter*0.70)/0.56;
+  float shoulderAmp = mix(-0.045,0.055,f) + 0.025*sin(t*0.61 + a*6.28);
+  curve += localBend + shoulderAmp*bell(shoulderX);
+  derivative += localBend*(-2.0*bendX/bendWidth) + shoulderAmp*bell(shoulderX)*(-2.0*shoulderX/0.56);
+  float distance = (q.y - curve) / sqrt(1.0 + derivative*derivative);
+
+  // Local width and intensity vary independently along the sweep.
+  float hotX = mix(-0.68, 0.65, c) + 0.30*sin(t*0.31 + g*6.28);
+  float envelope = 0.42 + 0.58*bell((q.x-hotX)/mix(0.48,1.05,a));
+  float width = mix(0.065,0.115,c) * (0.82 + 0.28*sin(q.x*2.1 + t*0.43 + a*5.0));
+  float ridge = bell(distance/width);
+  float halo = bell(distance/(width*2.8));
+  float below = 1.0 - smoothstep(-0.055,0.045,distance);
+  float depth = max(-distance,0.0);
+  float unevenDepth = mix(0.18,0.45,e) * (0.78 + 0.36*bell((q.x-mix(-0.5,0.5,g))/0.5));
+  unevenDepth *= 1.0 + 0.10*sin(t*0.23 + c*6.28);
+  float body = below * exp(-depth/unevenDepth);
+  // An offset, low broad wash adds depth without making another repeated ribbon.
+  float wash = below * bell((distance+0.25)/0.31) * bell((q.x+0.42-c*0.80)/0.78);
+
+  // A soft shadow intrudes from an outer edge, as in the reference's lower right.
+  // Its strength tapers near the light ridge, leaving an uneven underlit region.
+  float pocketSide = f>0.36 ? 1.0 : -1.0;
+  vec2 pocketCenter = vec2(pocketSide*mix(0.48,0.70,g),mix(-0.36,-0.20,h));
+  pocketCenter += vec2(0.08*sin(t*0.37 + b*6.28), 0.06*sin(t*0.47 + a*6.28));
+  vec2 pocket = q-pocketCenter;
+  pocket.x += 0.075*sin(pocket.y*6.0 + f*5.0 + t*0.31);
+  vec2 pocketRadius = pocket / vec2(mix(0.28,0.46,h), mix(0.22,0.36,f));
+  float ellipse = dot(pocketRadius, pocketRadius);
+  float recess = (1.0-smoothstep(0.22,1.65,ellipse)) * mix(0.83,0.985,e);
+  float underShadow = 1.0 - recess * (1.0-smoothstep(-0.19,-0.015,distance));
+  body *= underShadow;
+  wash *= underShadow;
+  float edgeNotch = 1.0 - 0.22*recess*bell((distance+0.025)/0.15);
+  halo *= edgeNotch;
+  ridge *= edgeNotch;
+
+  // A broad color field travels independently of the arc. Every composition
+  // moves through warm amber and cool teal instead of keeping a fixed tint.
+  float colorPhase = q.x*1.8 - t*0.85 + a*6.28
+                   + 0.45*sin(q.y*1.3 + t*0.37 + h*6.28);
+  float hue = smoothstep(0.18,0.82,0.5 + 0.5*sin(colorPhase));
+  vec3 bodyTint = mix(vec3(0.86,0.19,0.015),vec3(0.018,0.37,0.28),hue);
+  vec3 haloTint = mix(vec3(1.00,0.40,0.055),vec3(0.08,0.66,0.49),hue);
+  vec3 coreTint = mix(vec3(1.00,0.86,0.52),vec3(0.56,0.88,0.75),hue);
+  vec3 rgb = vec3(0.008,0.010,0.014);
+  rgb += bodyTint * (body*0.65 + wash*0.36) * envelope;
+  rgb += haloTint * halo * envelope * (1.4 * GLOW_STRENGTH);
+  rgb += coreTint * ridge * pow(envelope,1.5) * 0.78;
+
+  float edgeDistance = min(localX,1.0-localX);
+  // Keep a roughly one-pixel seam as the viewport changes.
+  float seam = 1.0-smoothstep(0.0,max(0.018,1.0/STRIPE_WIDTH),edgeDistance);
+  rgb *= 1.0 - ARC_SHADOW_STRENGTH*localX + ARC_HIGHLIGHT_STRENGTH*seam;
+  rgb += vec3(0.018,0.022,0.026) * seam * (0.12 + halo*0.6);
+  // Gentle compression keeps the bright edge luminous without clipping white.
+  rgb = rgb / (vec3(1.0) + rgb*0.21);
+  rgb *= GLASS_COLOR;
+  if (!COLOR_MODE) rgb = vec3(dot(rgb, vec3(0.2126,0.7152,0.0722)));
+  float grainMask = 0.15 + 0.85*smoothstep(0.004,0.040,max(rgb.r,max(rgb.g,rgb.b)));
+  float stepSize = 1.0/255.0;
+  uint noiseSeed = uint(uSpatialOffset.x*1000.0) ^ (uint(uSpatialOffset.y*1000.0)<<12u);
+  rgb += pixelNoise(uvec2(gl_FragCoord.xy),noiseSeed)*stepSize;
+  // Neutral grain overlays the glass, while the existing fine dither stays intact.
+  uvec2 grainPixel = uvec2(gl_FragCoord.xy);
+  float grainA = pixelNoise(grainPixel, noiseSeed ^ 0xa511e9b3u);
+  float grainB = pixelNoise(grainPixel, noiseSeed ^ 0x63d83595u);
+  float filmGrain = (grainA+grainB)*ARC_GRAIN_STRENGTH*grainMask;
+  rgb += vec3(filmGrain);
+  fragColor = vec4(clamp(rgb,0.0,1.0),1.0);
+}
+
+void main() {
+  // A compile-time branch removes the unused mode from the GPU program.
+  if (${NOISE_MODE === 'controlled'}) renderControlledNoise();
+  else renderDefaultNoise();
+}
+`;
 
 // =============================================================================
 // 3. Shader Compilation
@@ -371,16 +473,8 @@ const uniforms = {
 // =============================================================================
 // 6. Randomization
 // =============================================================================
-// Decision: Each reload gets a unique starting state via two mechanisms:
-//   - randomSeed offsets the time uniform → different animation phase
-//   - spatialOffset shifts the world position → different noise region
-//
-// Time-only offset was insufficient because it just slides along the same 1D
-// path through the noise field — the spatial pattern was recognizably similar
-// on each reload. The 2D spatial offset fixes this.
-//
-// Decision: Spatial offset range is 0–100 (not 0–10,000). Large offsets
-// exposed repetition artifacts in the hash function due to fract() wrapping.
+// Each load chooses a fixed composition and a phase along its continuous motion.
+// Keep offsets below 100 to avoid precision loss in the composition hash.
 
 const randomSeed    = Math.random() * 1e4;
 const spatialOffset = [Math.random() * 100.0, Math.random() * 100.0];
@@ -400,8 +494,8 @@ gl.uniform2f(uniforms.spatialOffset, spatialOffset[0], spatialOffset[1]);
 function handleResize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 1.0);
 
-  const width = Math.floor(window.innerWidth * dpr);
-  const height = Math.floor(window.innerHeight * dpr);
+  const width = Math.max(1, Math.floor(window.innerWidth * dpr));
+  const height = Math.max(1, Math.floor(window.innerHeight * dpr));
   if (canvas.width !== width) canvas.width = width;
   if (canvas.height !== height) canvas.height = height;
 
