@@ -21,20 +21,26 @@
 <canvas id="canvas"></canvas>
 
 <script>
+// Pick the animation, save, and reload the page in Plash.
+const NOISE_MODE = 'controlled'; // 'default' = original noise; 'controlled' = flowing arcs.
+if (!['default', 'controlled'].includes(NOISE_MODE)) {
+  throw new Error("NOISE_MODE must be 'default' or 'controlled'.");
+}
+
 // =============================================================================
 //
 //  Dithered FBM — Animated ordered-dithering wallpaper
 //
 //  A full-screen WebGL2 fragment shader that renders binary black/white pixels
-//  using ordered dithering (8×8 Bayer matrix) driven by domain-warped FBM
-//  noise, producing slow organic motion. Designed to run as a Plash (macOS)
+//  using ordered dithering (8×8 Bayer matrix) driven by flowing arcs or original
+//  domain-warped FBM noise. Designed to run as a Plash (macOS)
 //  desktop wallpaper.
 //
 //  Variant of Dotted FBM — same noise/warp/drift engine, but replaces the
 //  halftone dot grid with classic ordered dithering for a different aesthetic.
 //
 //  Performance budget (wallpaper = always on, must be cheap):
-//    - 8 noise evaluations per fragment (2-octave warp × 2 axes + 4-octave main)
+//    - Original FBM mode: 8 noise evaluations per fragment (2-octave warp × 2 axes + 4-octave main)
 //    - DPR capped at 1.0 — retina adds no visible detail at pixel-level dither
 //    - 24 fps cap — slow drift doesn't need 60 fps
 //    - Uniforms that don't change per-frame are uploaded only on resize
@@ -232,12 +238,9 @@ float fbmMain(vec2 coordinate) {
 }
 
 // =============================================================================
-// Main
+// Original FBM field
 // =============================================================================
-void main() {
-  // -- Coordinate setup -------------------------------------------------------
-  vec2 uv = gl_FragCoord.xy / uResolution.xy;
-
+float defaultNoise(vec2 uv) {
   vec2 worldPosition = uv
     * vec2(uResolution.x / uResolution.y, 1.0)  // Aspect ratio correction
     * ZOOM                                        // Noise field scale
@@ -264,14 +267,105 @@ void main() {
   float warpX = fbmWarp(driftedPosition + uTime * timeScale);
   float warpY = fbmWarp(driftedPosition + vec2(5.2, 1.3) + uTime * timeScale * 0.8);
 
-  float finalNoise = fbmMain(driftedPosition + vec2(warpX, warpY) * WARP_STRENGTH);
+  return fbmMain(driftedPosition + vec2(warpX, warpY) * WARP_STRENGTH);
+}
+
+// Seeded arc geometry follows the fluted canvas in viewport-height units.
+const float ARC_SCALE = 1.0;
+const float ARC_MOTION_MULTIPLIER = 4.0;
+
+float bell(float x) { return exp(-x * x); }
+
+float controlledLight(vec2 pixel) {
+  vec2 p = (pixel - 0.5 * uResolution) / uResolution.y * ARC_SCALE;
+  float t = uTime * SPEED * 0.0015 * ARC_MOTION_MULTIPLIER;
+  float a = hash(uSpatialOffset + vec2(9.1, 23.8));
+  float b = hash(uSpatialOffset + vec2(43.5, 7.2));
+  float c = hash(uSpatialOffset + vec2(17.3, 61.4));
+  float d = hash(uSpatialOffset + vec2(73.4, 35.6));
+  float e = hash(uSpatialOffset + vec2(26.1, 90.7));
+  float f = hash(uSpatialOffset + vec2(82.1, 14.9));
+  float g = hash(uSpatialOffset + vec2(37.6, 53.1));
+  float h = hash(uSpatialOffset + vec2(65.1, 72.2));
+
+  float angle = mix(-0.36, 0.36, d) + 0.12*sin(t*0.29 + a*6.28);
+  vec2 q = vec2(cos(angle)*p.x + sin(angle)*p.y,
+                -sin(angle)*p.x + cos(angle)*p.y);
+  // Some compositions rise from the opposite edge, keeping the collection varied.
+  float side = e > 0.78 ? -1.0 : 1.0;
+  q.y *= side;
+
+  float center = mix(-0.44, 0.44, a) + 0.12 * sin(t * 0.43 + c*6.28);
+  float curvature = mix(-0.52, 0.70, b) + 0.20*sin(t*0.37 + f*6.28);
+  float slope = mix(-0.23, 0.23, c) + 0.10*sin(t*0.47 + h*6.28);
+  float base = mix(-0.11, 0.12, d) + 0.15 * sin(t * 0.59 + b * 6.28);
+  float x = q.x - center;
+  float cubic = mix(-0.13, 0.13, e);
+  float curve = base + curvature*x*x + slope*x + cubic*x*x*x;
+  float derivative = 2.0*curvature*x + slope + 3.0*cubic*x*x;
+  // Two nonrepeating bends change the curve locally without making a wave train.
+  float bendCenter = mix(-0.52,0.54,f) + 0.16*sin(t*0.41 + e*6.28);
+  float bendWidth = mix(0.21,0.42,g) * (1.0 + 0.12*sin(t*0.53 + d*6.28));
+  float bendAmp = mix(-0.11,0.12,h) + 0.075*sin(t*0.73 + g*6.28);
+  float bendX = (q.x-bendCenter)/bendWidth;
+  float localBend = bendAmp*bell(bendX);
+  float shoulderX = (q.x+bendCenter*0.70)/0.56;
+  float shoulderAmp = mix(-0.045,0.055,f) + 0.025*sin(t*0.61 + a*6.28);
+  curve += localBend + shoulderAmp*bell(shoulderX);
+  derivative += localBend*(-2.0*bendX/bendWidth) + shoulderAmp*bell(shoulderX)*(-2.0*shoulderX/0.56);
+  float arcDistance = (q.y - curve) / sqrt(1.0 + derivative*derivative);
+
+  // Local width and intensity vary independently along the sweep.
+  float hotX = mix(-0.68, 0.65, c) + 0.30*sin(t*0.31 + g*6.28);
+  float envelope = 0.42 + 0.58*bell((q.x-hotX)/mix(0.48,1.05,a));
+  float width = mix(0.065,0.115,c) * (0.82 + 0.28*sin(q.x*2.1 + t*0.43 + a*5.0));
+  float ridge = bell(arcDistance/width);
+  float halo = bell(arcDistance/(width*2.8));
+  float below = 1.0 - smoothstep(-0.055,0.045,arcDistance);
+  float depth = max(-arcDistance,0.0);
+  float unevenDepth = mix(0.18,0.45,e) * (0.78 + 0.36*bell((q.x-mix(-0.5,0.5,g))/0.5));
+  unevenDepth *= 1.0 + 0.10*sin(t*0.23 + c*6.28);
+  float body = below * exp(-depth/unevenDepth);
+  // An offset, low broad wash adds depth without making another repeated ribbon.
+  float wash = below * bell((arcDistance+0.25)/0.31) * bell((q.x+0.42-c*0.80)/0.78);
+
+  // A soft shadow intrudes from an outer edge, as in the reference's lower right.
+  // Its strength tapers near the light ridge, leaving an uneven underlit region.
+  float pocketSide = f>0.36 ? 1.0 : -1.0;
+  vec2 pocketCenter = vec2(pocketSide*mix(0.48,0.70,g),mix(-0.36,-0.20,h));
+  pocketCenter += vec2(0.08*sin(t*0.37 + b*6.28), 0.06*sin(t*0.47 + a*6.28));
+  vec2 pocket = q-pocketCenter;
+  pocket.x += 0.075*sin(pocket.y*6.0 + f*5.0 + t*0.31);
+  vec2 pocketRadius = pocket / vec2(mix(0.28,0.46,h), mix(0.22,0.36,f));
+  float ellipse = dot(pocketRadius, pocketRadius);
+  float recess = (1.0-smoothstep(0.22,1.65,ellipse)) * mix(0.83,0.985,e);
+  float underShadow = 1.0 - recess * (1.0-smoothstep(-0.19,-0.015,arcDistance));
+  body *= underShadow;
+  wash *= underShadow;
+  float edgeNotch = 1.0 - 0.22*recess*bell((arcDistance+0.025)/0.15);
+  halo *= edgeNotch;
+  ridge *= edgeNotch;
+
+  // Translate the traveling color field into a change in monochrome intensity.
+  float phase = q.x*1.8 - t*0.85 + a*6.28 + 0.45*sin(q.y*1.3 + t*0.37 + h*6.28);
+  float intensity = mix(0.76, 1.0, smoothstep(0.18, 0.82, 0.5 + 0.5*sin(phase)));
+  float light = (0.34*body + 0.20*wash + 0.24*halo)*envelope
+              + 0.62*ridge*pow(envelope, 1.5);
+  return clamp(intensity * light, 0.0, 1.0);
+}
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / uResolution.xy;
+
 
   // -- Brightness bias --------------------------------------------------------
   // Decision: FBM noise clusters around 0.4–0.7. Without remapping, the Bayer
   // comparison produces too much white. This remap centers the noise around
   // BRIGHTNESS, with a 1.2× contrast stretch to maintain tonal range.
   // Lower BRIGHTNESS = more black. Higher = more white.
-  finalNoise = clamp((finalNoise - 0.5) * 1.2 + BRIGHTNESS, 0.0, 1.0);
+  float finalNoise = ${NOISE_MODE === 'controlled'}
+    ? clamp(controlledLight(gl_FragCoord.xy) + (BRIGHTNESS - 0.1), 0.0, 1.0)
+    : clamp((defaultNoise(uv) - 0.5) * 1.2 + BRIGHTNESS, 0.0, 1.0);
 
   // -- Ordered dithering (8×8 Bayer matrix) -----------------------------------
   // Decision: Pixel position is quantized to DITHER_SIZE-scaled cells, then

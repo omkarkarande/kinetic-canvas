@@ -13,21 +13,24 @@ browser and it runs.
 
 ## Canvases
 
-> Dithered and dotted previews are sped up ~3×. The fluted mode previews
-> below show the actual animation speed.
+All three canvases start in controlled mode. To use the original noise, set
+`NOISE_MODE = 'default'` near the top of a canvas's `index.html` and reload.
 
 ### `dithered/`
-**Dithered FBM** — binary black/white pixels via an 8×8 Bayer ordered-dithering
-matrix, driven by domain-warped FBM noise. Slow organic motion with a crisp
-retro/print aesthetic.
 
-<img src="dithered/demo.gif" alt="Dithered FBM preview" style="border-radius: 12px" />
+A moving arc controls the density of white pixels in each 8×8 Bayer tile.
+
+| Controlled arcs · real time | Original FBM · 3× speed |
+| --- | --- |
+| ![Dithered controlled arcs](dithered/demo-controlled.gif) | ![Dithered original noise](dithered/demo.gif) |
 
 ### `dotted/`
-**Dotted FBM** — a halftone grid of white dots on black. Dot radii are modulated
-by the same warped noise field, producing a breathing halftone look.
 
-<img src="dotted/demo.gif" alt="Dotted FBM preview" style="border-radius: 12px" />
+A moving arc changes dot radius across a fixed halftone grid.
+
+| Controlled arcs · real time | Original FBM · 3× speed |
+| --- | --- |
+| ![Dotted controlled arcs](dotted/demo-controlled.gif) | ![Dotted original noise](dotted/demo.gif) |
 
 ### `fluted/`
 **Fluted Glass** starts in controlled mode: defined arcs with moving bends,
@@ -66,10 +69,10 @@ These two previews play at **real-time speed**:
 The desktop canvases share these conventions:
 
 - A WebGL2 fragment shader fills the viewport
-- Dithered/dotted use warped noise; fluted offers original noise or controlled arcs
+- Controlled mode animates seeded arcs. Default mode uses the original warped noise.
 - Per-reload randomized time and spatial offset — every launch looks different
 - DPR capped at 1.0, frame rate capped (15–24 fps) — cheap enough to run always-on
-- Visual tunables are GLSL `const`; fluted’s `NOISE_MODE` flag is JavaScript near the top of its file
+- Visual tunables are GLSL `const`; each canvas’s `NOISE_MODE` flag is near the top of its JavaScript
 
 ## Running locally
 
@@ -116,12 +119,12 @@ so these canvases don't burn GPU when you can't see them.
 ### Tweaking a canvas for your setup
 
 Visual tunables live as `const` values in each fragment shader — look for the
-`Tunable constants` block. Fluted’s `NOISE_MODE` flag is near the top of its
-JavaScript. Common visual controls:
+`Tunable constants` block. Common visual controls:
 
 - `SPEED` — animation speed (0 = frozen)
-- `ZOOM` — noise field scale in dithered/dotted and fluted’s default mode
-- `ARC_SCALE` / `STRIPE_WIDTH` — arc scale and glass pane width in fluted
+- `ZOOM` — noise field scale in default mode
+- `ARC_SCALE` / `ARC_MOTION_MULTIPLIER` — arc scale and motion rate in controlled mode
+- `STRIPE_WIDTH` — glass pane width in fluted
 - `BRIGHTNESS` / `DOT_COLOR` / `GLASS_COLOR` — overall brightness
 - `FADE_TOP` / `FADE_BOTTOM` / `FADE_LEFT` / `FADE_RIGHT` — per-edge vignette
 
